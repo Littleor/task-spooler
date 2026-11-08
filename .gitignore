@@ -42,3 +42,7 @@ obj/
 *.o
 /tests/__pycache__/
 
+
+# Isolated regression build
+build-test/
+build-durable/

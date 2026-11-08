@@ -9,7 +9,7 @@
 
 enum {
     CMD_LEN = 500,
-    PROTOCOL_VERSION = 731
+    PROTOCOL_VERSION = 732
 };
 
 /* Keep the wire message size stable; mode 2 sends a candidate-ID vector. */
@@ -58,7 +58,10 @@ enum MsgTypes {
     SET_FREE_PERC,
     GET_FREE_PERC,
     GET_LOGDIR,
-    SET_LOGDIR
+    SET_LOGDIR,
+    REATTACH,
+    REATTACH_OK,
+    JOB_ACK
 };
 
 enum Request {
@@ -212,6 +215,8 @@ struct Procinfo {
 };
 
 struct Job {
+    int attached;
+    char recovery_token[33];
     struct Job *next;
     int jobid;
     char *command;
@@ -555,3 +560,12 @@ int getFreePercentage();
 
 void cleanupGpu();
 #endif
+
+int state_enabled(void);
+void state_save(void);
+void state_load(void);
+const char *job_token(int id);
+int job_attach(int id, const char *token);
+void job_detach(int id);
+int job_state(int id);
+void queue_audit(const char *event, int jobid, int peer);

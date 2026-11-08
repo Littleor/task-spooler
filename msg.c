@@ -1,115 +1,46 @@
-/*
-    Task Spooler - a task queue system for the unix user
-    Copyright (C) 2007-2009  Lluís Batlle i Rossell
-
-    Please find the license in the provided COPYING file.
-*/
+/* Exact framed I/O: EOF and EINTR must not spin or masquerade as a frame. */
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <stdio.h>
-#include <sys/time.h>
-#include <stdlib.h>
 #include <unistd.h>
-
+#include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
 #include "main.h"
 
-void send_bytes(const int fd, const char *data, int bytes)
-{
-    int res;
-    int offset = 0;
-
-    while(1)
-    {
-        res = send(fd, data + offset, bytes, 0);
-        if(res == -1)
-        {
-            warning("Sending %i bytes to %i.", bytes, fd);
-            break;
-        }
-        if(res == bytes)
-            break;
-        offset += res;
-        bytes -= res;
+void send_bytes(int fd,const char *data,int bytes) {
+    int offset=0;
+    while(offset<bytes) {
+        ssize_t n=send(fd,data+offset,bytes-offset,MSG_NOSIGNAL);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0)return;
+        offset+=(int)n;
     }
 }
-
-int recv_bytes(const int fd, char *data, int bytes)
-{
-    int res;
-    int offset = 0;
-
-    while(1)
-    {
-        res = recv(fd, data + offset, bytes, 0);
-        if(res == -1)
-        {
-            warning("Receiving %i bytes from %i.", bytes, fd);
-            break;
-        }
-        if(res == bytes)
-            break;
-        offset += res;
-        bytes -= res;
+int recv_bytes(int fd,char *data,int bytes) {
+    int offset=0;
+    if(bytes<0){errno=EINVAL;return -1;}
+    while(offset<bytes) {
+        ssize_t n=recv(fd,data+offset,bytes-offset,0);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0)return offset? -1:(int)n;
+        offset+=(int)n;
     }
-
-    return res;
+    return offset;
 }
-
-void send_msg(const int fd, const struct Msg *m)
-{
-    int res;
-
-    if (0)
-        msgdump(stderr, m);
-    res = send(fd, m, sizeof(*m), 0);
-    if(res == -1 || res != sizeof(*m))
-        warning_msg(m, "Sending a message to %i, sent %i bytes, should "
-                "send %i.", fd,
-                res, sizeof(*m));
+void send_msg(int fd,const struct Msg *m){send_bytes(fd,(const char*)m,sizeof(*m));}
+int recv_msg(int fd,struct Msg *m){return recv_bytes(fd,(char*)m,sizeof(*m));}
+void send_ints(int fd,const int *data,int num) {
+    send_bytes(fd,(const char*)&num,sizeof(num));
+    if(num>0)send_bytes(fd,(const char*)data,num*sizeof(int));
 }
-
-int recv_msg(const int fd, struct Msg *m)
-{
-    int res;
-
-    res = recv(fd, m, sizeof(*m), 0);
-    if(res == -1)
-        warning_msg(m, "Receiving a message from %i.", fd);
-    if (res == sizeof(*m) && 0)
-        msgdump(stderr, m);
-    if (res != sizeof(*m) && res > 0)
-        warning_msg(m, "Receiving a message from %i, received %i bytes, "
-                "should have received %i.", fd,
-                res, sizeof(*m));
-
-    return res;
-}
-
-void send_ints(const int fd, const int* data, int num) {
-    int res;
-    res = write(fd, &num, sizeof(int));
-    if (res == -1)
-        warning("Sending to %i.", fd);
-
-    if (num) {
-        res = write(fd, data, num * sizeof(int));
-        if (res == -1)
-            warning("Sending %i bytes to %i.", num * sizeof(int), fd);
+int *recv_ints(int fd,int *num) {
+    if(recv_bytes(fd,(char*)num,sizeof(*num))!=sizeof(*num)||*num<0||*num>1000000) {
+        *num=0;errno=EPROTO;return NULL;
     }
-}
-
-int *recv_ints(const int fd, int *num) {
-    int res;
-    res = read(fd, num, sizeof(int));
-    if (res == -1)
-        warning("Receiving from %i.", fd);
-
-    int *data = 0;
-    if (*num) {
-        data = (int *) malloc(*num * sizeof(int));
-        res = read(fd, data, sizeof(int) * *num);
-        if (res == -1)
-            warning("Receiving %i bytes from %i.", sizeof(int) * *num, fd);
+    if(!*num)return NULL;
+    int *data=malloc(*num*sizeof(int));
+    if(!data || recv_bytes(fd,(char*)data,*num*sizeof(int))!=*num*sizeof(int)) {
+        free(data);*num=0;errno=EPROTO;return NULL;
     }
     return data;
 }

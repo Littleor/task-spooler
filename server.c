@@ -203,11 +203,13 @@ void server_main(int notify_fd, char *_path) {
 
     initialize_log_dir();
 
-    notify_parent(notify_fd);
-
 #ifndef CPU
     initGPU();
 #endif
+    state_load();
+    state_save();
+    queue_audit("started",-1,-1);
+    notify_parent(notify_fd);
 
     feishu_init();
     server_loop(ls);
@@ -290,6 +292,7 @@ static void server_loop(int ls) {
             conn = get_conn_of_jobid(newjob);
             /* This next marks the firstjob state to RUNNING */
             s_mark_job_running(newjob);
+            state_save();
             s_runjob(newjob, conn);
 
             while ((awaken_job = wake_hold_client()) != -1) {
@@ -305,6 +308,8 @@ static void server_loop(int ls) {
 }
 
 static void end_server(int ls) {
+    state_save();
+    queue_audit("clean_shutdown",-1,-1);
     feishu_shutdown();
     close(ls);
     unlink(path);
@@ -333,6 +338,15 @@ static void remove_connection(int index) {
 
 static void
 clean_after_client_disappeared(int socket, int index) {
+    if (state_enabled() && client_cs[index].hasjob) {
+        queue_audit("executor_disconnected",client_cs[index].jobid,-1);
+        job_detach(client_cs[index].jobid);
+        client_cs[index].hasjob = 0;
+        close(socket);
+        remove_connection(index);
+        state_save();
+        return;
+    }
     /* Act as if the job ended. */
     int jobid = client_cs[index].jobid;
     if (client_cs[index].hasjob) {
@@ -382,13 +396,34 @@ client_read(int index) {
         return NOBREAK;
     }
 
+    if (res != sizeof(m)) { clean_after_client_disappeared(s,index); return NOBREAK; }
+
     /* Process message */
     switch (m.type) {
+        case REATTACH: {
+            char token[33];int id=m.u.swap.jobid1,phase=m.u.swap.jobid2;
+            struct Msg answer=default_msg();
+            answer.type=REATTACH_OK;
+            if (recv_bytes(s,token,33)!=33 || token[32] || !job_attach(id,token)) {
+                answer.u.state=-1;send_msg(s,&answer);break;
+            }
+            client_cs[index].jobid=id;client_cs[index].hasjob=1;
+            answer.u.state=job_state(id);send_msg(s,&answer);
+            if (phase==0 && answer.u.state==RUNNING) s_send_runjob(s,id);
+            break;
+        }
         case KILL_SERVER:
+            { struct { int pid; unsigned int uid,gid; } peer; socklen_t n=sizeof(peer);
+              int pid=-1;
+#ifdef SO_PEERCRED
+              if(getsockopt(s,SOL_SOCKET,SO_PEERCRED,&peer,&n)==0)pid=peer.pid;
+#endif
+              queue_audit("shutdown_requested",-1,pid); }
             return BREAK; /* break in the parent*/
             break;
         case NEWJOB:
             client_cs[index].jobid = s_newjob(s, &m);
+            if (client_cs[index].jobid<0) return CLOSE;
             client_cs[index].hasjob = 1;
             if (!job_is_holding_client(client_cs[index].jobid) || m.u.newjob.wait_enqueuing)
                 s_notify_job_submitted(client_cs[index].jobid);
@@ -400,17 +435,19 @@ client_read(int index) {
             }
             break;
         case RUNJOB_OK: {
+            if (!client_cs[index].hasjob || m.u.output.ofilename_size<0 || m.u.output.ofilename_size>1048576) return CLOSE;
             char *buffer = 0;
             if (m.u.output.store_output) {
                 /* Receive the output filename */
                 buffer = (char *) malloc(m.u.output.ofilename_size);
                 res = recv_bytes(s, buffer,
                                  m.u.output.ofilename_size);
-                if (res != m.u.output.ofilename_size)
-                    error("Reading the ofilename");
+                if (res != m.u.output.ofilename_size || (res>0 && buffer[res-1])) {free(buffer);return CLOSE;}
             }
             s_process_runjob_ok(client_cs[index].jobid, buffer,
                                 m.u.output.pid);
+            state_save();
+            struct Msg ack=default_msg();ack.type=JOB_ACK;send_msg(s,&ack);
         }
             break;
         case KILL_ALL:
@@ -445,12 +482,17 @@ client_read(int index) {
             s_send_cmd(s, m.u.jobid);
             break;
         case ENDJOB:
-            job_finished(&m.u.result, client_cs[index].jobid);
+            if (!client_cs[index].hasjob) return CLOSE;
+            if (job_state(client_cs[index].jobid)==RUNNING)
+                job_finished(&m.u.result, client_cs[index].jobid);
             /* For the dependencies */
             check_notify_list(client_cs[index].jobid);
             /* We don't want this connection to do anything
              * more related to the jobid, secially on remove_connection
              * when we receive the EOC. */
+            job_detach(client_cs[index].jobid);
+            state_save();
+            { struct Msg ack=default_msg();ack.type=JOB_ACK;send_msg(s,&ack); }
             client_cs[index].hasjob = 0;
             break;
         case CLEAR_FINISHED:
@@ -494,6 +536,7 @@ client_read(int index) {
             break;
         case SET_MAX_SLOTS:
             s_set_max_slots(m.u.max_slots);
+            queue_audit("slots_changed",-1,-1);
             break;
         case GET_MAX_SLOTS:
             s_get_max_slots(s);
@@ -569,8 +612,9 @@ static void s_newjob_ok(int index) {
 
     m.type = NEWJOB_OK;
     m.u.jobid = client_cs[index].jobid;
-
+    state_save();
     send_msg(s, &m);
+    send_bytes(s,job_token(m.u.jobid),33);
 }
 
 static void s_newjob_nok(int index) {

@@ -14,6 +14,10 @@
 
 #include "main.h"
 
+static char recovery_token[33];
+static int reconnect_job(int phase);
+static int wait_running_request;
+
 static void c_end_of_job(const struct Result *res);
 
 static void c_wait_job_send();
@@ -110,6 +114,7 @@ void c_new_job() {
     free(myenv);
     free(command_line.depend_on);
     free(command_line.gpu_nums);
+    command_line.gpu_nums = NULL;
 }
 
 int c_wait_newjob_ok() {
@@ -126,6 +131,7 @@ int c_wait_newjob_ok() {
     if (m.type != NEWJOB_OK)
         error("Error getting the newjob_ok");
 
+    if (recv_bytes(server_socket,recovery_token,33)!=33) error("Missing job recovery token");
     return m.u.jobid;
 }
 
@@ -135,11 +141,10 @@ int c_wait_server_commands() {
 
     while (1) {
         res = recv_msg(server_socket, &m);
-        if (res == -1)
-            error("Error in wait_server_commands");
-
-        if (res == 0)
-            break;
+        if (res <= 0) {
+            if (!state_enabled() || reconnect_job(0)<0) break;
+            continue;
+        }
         if (res != sizeof(m))
             error("Error in wait_server_commands");
         if (m.type == RUNJOB) {
@@ -162,7 +167,7 @@ int c_wait_server_commands() {
                     char* tmp2 = ints_to_chars(freeGpuList, num_gpus, ",");
                     strcpy(tmp, "CUDA_VISIBLE_DEVICES=");
                     strcat(tmp, tmp2);
-                    putenv(tmp);
+                    setenv("CUDA_VISIBLE_DEVICES",tmp+strlen("CUDA_VISIBLE_DEVICES="),1);
                     free(freeGpuList);
                     free(tmp2);
                 } else {
@@ -327,11 +332,13 @@ void c_send_runjob_ok(const char *ofname, int pid) {
     else
         m.u.output.ofilename_size = 0;
 
-    send_msg(server_socket, &m);
-
-    /* Send the filename */
-    if (command_line.store_output)
-        send_bytes(server_socket, ofname, m.u.output.ofilename_size);
+    for (;;) {
+        struct Msg ack=default_msg();
+        send_msg(server_socket,&m);
+        if (m.u.output.ofilename_size) send_bytes(server_socket,ofname,m.u.output.ofilename_size);
+        if (recv_msg(server_socket,&ack)==sizeof(ack) && ack.type==JOB_ACK) break;
+        if (!state_enabled() || reconnect_job(1)<0) error("Lost queue while reporting running job");
+    }
 }
 
 static void c_end_of_job(const struct Result *res) {
@@ -339,8 +346,12 @@ static void c_end_of_job(const struct Result *res) {
 
     m.type = ENDJOB;
     m.u.result = *res; /* struct copy */
-
-    send_msg(server_socket, &m);
+    for (;;) {
+        struct Msg ack=default_msg();
+        send_msg(server_socket,&m);
+        if (recv_msg(server_socket,&ack)==sizeof(ack) && ack.type==JOB_ACK) break;
+        if (!state_enabled() || reconnect_job(2)<0) error("Lost queue while reporting completion");
+    }
 }
 
 void c_shutdown_server() {
@@ -529,9 +540,13 @@ int c_wait_job_recv() {
     char *string = 0;
 
     /* Receive the answer */
-    res = recv_msg(server_socket, &m);
-    if (res != sizeof(m))
-        error("Error in wait_job");
+    for (;;) {
+        res = recv_msg(server_socket,&m);
+        if (res==sizeof(m)) break;
+        if (!state_enabled()) error("Error in wait_job");
+        close(server_socket);sleep(1);ensure_server_up();c_check_version();
+        if (wait_running_request) c_wait_running_job_send(); else c_wait_job_send();
+    }
     switch (m.type) {
         case WAITJOB_OK:
             return m.u.result.errorlevel;
@@ -573,12 +588,14 @@ static void c_wait_running_job_send() {
 
 /* Returns the errorlevel */
 int c_wait_job() {
+    wait_running_request=0;
     c_wait_job_send();
     return c_wait_job_recv();
 }
 
 /* Returns the errorlevel */
 int c_wait_running_job() {
+    wait_running_request=1;
     c_wait_running_job_send();
     return c_wait_job_recv();
 }
@@ -935,4 +952,17 @@ void c_set_logdir() {
     m.u.size = strlen(command_line.label) + 1;
     send_msg(server_socket, &m);
     send_bytes(server_socket, command_line.label, m.u.size);
+}
+
+/* The same executor survives daemon failure. Never fork/replay a job here. */
+static int reconnect_job(int phase) {
+    close(server_socket);
+    sleep(1);
+    ensure_server_up();
+    c_check_version();
+    struct Msg m=default_msg(),answer=default_msg();
+    m.type=REATTACH;m.u.swap.jobid1=command_line.jobid;m.u.swap.jobid2=phase;
+    send_msg(server_socket,&m);send_bytes(server_socket,recovery_token,33);
+    if (recv_msg(server_socket,&answer)!=sizeof(answer) || answer.type!=REATTACH_OK) return -1;
+    return answer.u.state;
 }

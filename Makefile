@@ -99,3 +99,5 @@ uninstall:
 uninstall-local:
 	rm -f $(PREFIX_LOCAL)/bin/$(TARGET)
 	rm -f $(PREFIX_LOCAL)/.local/share/man/man1/$(TARGET).1
+
+jobs.o: persistence.inc

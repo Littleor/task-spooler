@@ -5,6 +5,7 @@
     Please find the license in the provided COPYING file.
 */
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -36,8 +37,9 @@ int fd_nprintf(int fd, int maxsize, const char *fmt, ...)
     while (rest > 0)
     {
         int res;
-        res = write(fd, out, rest);
-        if (res == -1)
+        res = write(fd, out + size - rest, rest);
+        if (res < 0 && errno == EINTR) continue;
+        if (res <= 0)
         {
             warning("Cannot write more chars in pinfo_dump");
             break;

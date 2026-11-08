@@ -20,6 +20,7 @@
 #include <assert.h>
 
 #include "main.h"
+#include <errno.h>
 
 /* from signals.c */
 extern int signals_child_pid; /* 0, not set. otherwise, set. */
@@ -59,7 +60,9 @@ static void run_parent(int fd_read_filename, int pid, struct Result *result) {
 
     c_send_runjob_ok(ofname, pid);
 
-    wait(&status);
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) error("Waiting for the job process failed");
+    }
 
     /* Set the errorlevel */
     if (WIFEXITED(status)) {

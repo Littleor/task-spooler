@@ -276,3 +276,59 @@ cmake -S . -B build -DTASK_SPOOLER_COMPILE_CUDA=OFF -DBUILD_TESTING=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+## Durable scheduler recovery (protocol 732)
+
+Set TS_STATE_PATH to an absolute path in a private directory to enable durable
+state, for example $HOME/.local/state/task-spooler/queue.state. Create its parent
+directory with mode 0700. Set TS_SLOTS=2 for a two-slot cold start.
+
+The server atomically replaces a mode-0600 snapshot and fsyncs the file and
+directory before acknowledging submissions, dispatches and results. It stores
+job IDs and the next ID, ordering, dependencies, GPU candidates and reservations,
+output paths, results, slots, log directory, GPU free threshold and daemon
+environment. **Snapshots contain private environment settings; do not publish
+them.** A checksum, format/ABI version and socket identity are checked on load.
+Corrupt, incompatible or cross-queue state fails closed instead of silently
+starting an empty queue. Back up state before a version upgrade.
+
+On scheduler failure, surviving executor clients reconnect using their original
+job ID and a random per-job token. Their original argv, working directory and
+environment remain in the executor; running commands are not relaunched.
+Completion acknowledgements are idempotent and ts -w reconnects as well.
+Restored queued jobs cannot start until their executor reconnects, and restored
+running jobs continue reserving their slots and GPUs.
+
+This is **scheduler-process crash recovery**, not checkpointing arbitrary
+programs or reboot recovery. If an executor or the entire machine also dies,
+the record remains visible but is not blindly replayed: verify the original
+process/result before cancelling and explicitly resubmitting it. An uncertain
+dispatch is never converted into a successful result. Remove queued jobs with
+ts -r ID, rather than killing their executor process. ts -K is not a pause
+mechanism for durable queues: live executors can bring the scheduler back.
+
+TS_SLOTS is a cold-start default; a saved slot setting takes precedence.
+Changing slots with ts -S N is persisted. On the shared two-GPU deployment,
+the launcher loads TS_SLOTS=2 from /etc/task-spooler/queue.env; isolated
+TS_SOCKET queues retain their own settings. The .audit sidecar records
+daemon starts, requested shutdowns (including the peer PID), slot changes and
+executor disconnects without copying commands or credentials.
+
+Drain protocol-731 queues before activating protocol 732. Do not replace a live
+server and expect older executor clients to understand recovery messages. A
+deployment should fence submissions, verify the queue is idle under that fence,
+archive the old list, stop only that idle server and atomically switch binaries.
+A pending upgrade must not interrupt running evaluations.
+
+### Recovery tests
+
+The CMake BUILD_TESTING suite includes private CPU and fake-NVML queues. It
+kills scheduler processes repeatedly with running/queued jobs, checks no double
+execution, retained exit status and GPU affinity, waiting-client reconnects,
+concurrent cold starts, truncated frames, corrupt snapshots, and disconnected
+queued clients with zero busy slots. No real GPUs or real webhooks are used.
+
+The old implementation had a reproducible fatal path: disconnecting a queued
+client while busy_slots == 0 called job_finished() and terminated the server.
+That bug is fixed. Finding this path is not proof of the cause of any historical
+outage without corresponding logs or a core dump.

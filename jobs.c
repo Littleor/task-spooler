@@ -588,6 +588,8 @@ void s_list_gpu(int s) {
 #endif
 
 static void init_job(struct Job *p) {
+    memset(p, 0, sizeof(*p));
+    p->attached = 1;
     p->next = 0;
     p->output_filename = 0;
     p->pid = 0;
@@ -658,9 +660,20 @@ int s_newjob(int s, struct Msg *m) {
     struct Job *p;
     int res;
 
+    if (m->u.newjob.command_size<1 || m->u.newjob.command_size>1048576 ||
+        m->u.newjob.label_size<0 || m->u.newjob.label_size>1048576 ||
+        m->u.newjob.env_size<0 || m->u.newjob.env_size>1048576 ||
+        m->u.newjob.gpus<0 || m->u.newjob.gpus>1024 ||
+        m->u.newjob.depend_on_size<0 || m->u.newjob.depend_on_size>100000 ||
+        m->u.newjob.num_slots<1) return -1;
     p = newjobptr();
 
     p->jobid = jobids++;
+    FILE *random = fopen("/dev/urandom", "rb");
+    unsigned char token[16];
+    if (!random || fread(token, 1, 16, random) != 16) error("Cannot generate recovery token");
+    fclose(random);
+    for (int i=0;i<16;i++) sprintf(p->recovery_token+2*i, "%02x", token[i]);
 
     /* GPUs */
     p->num_gpus = m->u.newjob.gpus;
@@ -682,7 +695,7 @@ int s_newjob(int s, struct Msg *m) {
 
     p->num_slots = m->u.newjob.num_slots;
     p->store_output = m->u.newjob.store_output;
-    p->should_keep_finished = m->u.newjob.should_keep_finished;
+    p->should_keep_finished = m->u.newjob.should_keep_finished || state_enabled();
 
     /* this error level here is used internally to decide whether a job should be run or not
      * so it only matters whether the error level is 0 or not.
@@ -776,42 +789,42 @@ int s_newjob(int s, struct Msg *m) {
     pinfo_set_enqueue_time(&p->info);
 
     /* load the command */
-    p->command = malloc(m->u.newjob.command_size);
+    p->command = calloc(1,m->u.newjob.command_size);
     if (p->command == 0)
         error("Cannot allocate memory in s_newjob command_size (%i)",
               m->u.newjob.command_size);
     res = recv_bytes(s, p->command, m->u.newjob.command_size);
-    if (res == -1)
-        error("wrong bytes received");
+    if (res != m->u.newjob.command_size || p->command[m->u.newjob.command_size-1]) goto invalid_job;
 
     /* load the label */
     if (m->u.newjob.label_size > 0) {
         char *ptr;
-        ptr = (char *) malloc(m->u.newjob.label_size);
+        ptr = (char *) calloc(1,m->u.newjob.label_size);
         if (ptr == 0)
             error("Cannot allocate memory in s_newjob label_size(%i)",
                   m->u.newjob.label_size);
         res = recv_bytes(s, ptr, m->u.newjob.label_size);
-        if (res == -1)
-            error("wrong bytes received");
+        if (res != m->u.newjob.label_size || ptr[m->u.newjob.label_size-1]) {free(ptr);goto invalid_job;}
         p->label = ptr;
     }
 
     /* load the info */
     if (m->u.newjob.env_size > 0) {
         char *ptr;
-        ptr = (char *) malloc(m->u.newjob.env_size);
+        ptr = (char *) calloc(1,m->u.newjob.env_size);
         if (ptr == 0)
             error("Cannot allocate memory in s_newjob env_size(%i)",
                   m->u.newjob.env_size);
         res = recv_bytes(s, ptr, m->u.newjob.env_size);
-        if (res == -1)
-            error("wrong bytes received");
+        if (res != m->u.newjob.env_size || ptr[m->u.newjob.env_size-1]) {free(ptr);goto invalid_job;}
         pinfo_addinfo(&p->info, m->u.newjob.env_size + 100,
                       "Environment:\n%s", ptr);
         free(ptr);
     }
     return p->jobid;
+invalid_job:
+    s_removejob(p->jobid);
+    return -1;
 }
 
 /* This assumes the jobid exists */
@@ -870,7 +883,7 @@ int next_run_job() {
     /* Look for a runnable task */
     p = firstjob;
     while (p != 0) {
-        if (p->state == QUEUED || p->state == ALLOCATING) {
+        if (p->attached && (p->state == QUEUED || p->state == ALLOCATING)) {
 #ifndef CPU
             if (freeGpuList == NULL) {
                 p = p->next;
@@ -1023,23 +1036,24 @@ static int in_notify_list(int jobid) {
 void job_finished(const struct Result *result, int jobid) {
     struct Job *p;
 
-    if (busy_slots <= 0)
-        error("Wrong state in the server. busy_slots = %i instead of greater than 0", busy_slots);
-
     p = findjob(jobid);
     if (p == 0)
         error("on jobid %i finished, it doesn't exist", jobid);
 
 #ifndef CPU
-    /* Recycle GPUs */
-    broadcastFreeGpus(p->num_gpus, p->gpu_ids);
+    /* A disconnected queued client never owned these GPUs. */
+    if (p->state == RUNNING)
+        broadcastFreeGpus(p->num_gpus, p->gpu_ids);
 #endif
 
     /* The job may be not only in running state, but also in other states, as
      * we call this to clean up the jobs list in case of the client closing the
      * connection. */
-    if (p->state == RUNNING)
-        busy_slots = busy_slots - p->num_slots;
+    if (p->state == RUNNING) {
+        if (busy_slots < p->num_slots)
+            error("Running job slot accounting is inconsistent");
+        busy_slots -= p->num_slots;
+    }
 
     /* Mark state */
     if (result->skipped)
@@ -1208,8 +1222,9 @@ void s_job_info(int s, int jobid) {
         write(s, "\n", 1);
         free(allowed);
     }
-    fd_nprintf(s, 100, "GPU IDs: %s\n", ints_to_chars(
-            p->gpu_ids, p->num_gpus ? p->num_gpus : 1, ","));
+    char *ids=ints_to_chars(p->gpu_ids,p->num_gpus,",");
+    fd_nprintf(s,100,"GPU IDs: %s\n",*ids?ids:"none");
+    free(ids);
 #endif
     fd_nprintf(s, 100, "Enqueue time: %s",
                ctime(&p->info.enqueue_time.tv_sec));
@@ -1917,3 +1932,5 @@ void s_set_logdir(const char* path) {
     logdir = realloc(logdir, strlen(path) + 1);
     strcpy(logdir, path);
 }
+
+#include "persistence.inc"

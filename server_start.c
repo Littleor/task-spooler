@@ -15,6 +15,8 @@
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <signal.h>
+#include <sys/file.h>
+#include <fcntl.h>
 
 #include "main.h"
 
@@ -22,6 +24,7 @@ int server_socket;
 
 static char *socket_path;
 static int should_check_owner = 0;
+static int startup_lock_fd = -1;
 
 static int fork_server();
 
@@ -112,6 +115,7 @@ static int fork_server() {
     switch (pid) {
         case 0: /* Child */
             close(p[0]);
+            if (startup_lock_fd >= 0) close(startup_lock_fd);
             close(server_socket);
             /* Close all std handles for the server */
             close(0);
@@ -139,6 +143,8 @@ void notify_parent(int fd) {
 int ensure_server_up() {
     int res;
     int notify_fd;
+    int lockfd;
+    char *lockpath;
 
     server_socket = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server_socket == -1)
@@ -159,11 +165,28 @@ int ensure_server_up() {
     if (!(errno == ENOENT || errno == ECONNREFUSED))
         error("c: cannot connect to the server");
 
-    if (errno == ECONNREFUSED)
-        unlink(socket_path);
+    /* Serialize cold starts, then retry: another client may have won. */
+    lockpath = malloc(strlen(socket_path) + 6);
+    sprintf(lockpath, "%s.lock", socket_path);
+    lockfd = open(lockpath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    free(lockpath);
+    if (lockfd < 0 || flock(lockfd, LOCK_EX) < 0) error("Cannot lock server startup");
+    close(server_socket);
+    server_socket = socket(AF_UNIX, SOCK_STREAM, 0);
+    res = try_connect(server_socket);
+    if (res == 0) {
+        try_check_ownership();
+        close(lockfd);
+        free(socket_path);
+        return 1;
+    }
+    if (errno != ENOENT && errno != ECONNREFUSED) error("Cannot connect under startup lock");
+    if (errno == ECONNREFUSED) unlink(socket_path);
 
     /* Try starting the server */
+    startup_lock_fd = lockfd;
     notify_fd = fork_server();
+    if (notify_fd < 0) error("Cannot fork server");
     wait_server_up(notify_fd);
     res = try_connect(server_socket);
 
@@ -173,6 +196,8 @@ int ensure_server_up() {
         exit(-1);
     }
 
+    close(lockfd);
+    startup_lock_fd = -1;
     free(socket_path);
 
     /* Good connection on the second time */
